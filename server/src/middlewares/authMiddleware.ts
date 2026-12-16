@@ -1,96 +1,89 @@
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
+import jwt, { JwtPayload } from 'jsonwebtoken';
+import mongoose from 'mongoose';
+import { User } from '../models/User.js';
+import { Session } from '../models/Session.js';
+import { getJwtSecret } from '../config/security.js';
 
 export interface AuthenticatedRequest extends Request {
-  user?: {
-    id: string;
-    role: string;
-  };
+  user?: { id: string; role: string };
+  sessionId?: string;
 }
 
-export const protect = async (
-  req: AuthenticatedRequest,
-  res: Response,
-  next: NextFunction
-): Promise<void> => {
-  let token: string | undefined;
+interface AuthClaims extends JwtPayload {
+  sub: string;
+  sid: string;
+}
 
-  // Read token from cookies
-  if (req.cookies && req.cookies.token) {
-    token = req.cookies.token;
+const tokenFromRequest = (req: AuthenticatedRequest): string | undefined =>
+  typeof req.cookies?.token === 'string' ? req.cookies.token : undefined;
+
+const resolveAuthentication = async (token: string): Promise<{ id: string; role: string; sessionId: string } | null> => {
+  let decoded: AuthClaims;
+  try {
+    const value = jwt.verify(token, getJwtSecret());
+    if (!value || typeof value === 'string') return null;
+    decoded = value as AuthClaims;
+  } catch {
+    return null;
   }
 
-  // Check if token exists
+  if (typeof decoded.sub !== 'string' || !mongoose.isValidObjectId(decoded.sub) ||
+      typeof decoded.sid !== 'string' || !mongoose.isValidObjectId(decoded.sid)) return null;
+
+  const now = new Date();
+  const [session, user] = await Promise.all([
+    Session.findOne({ _id: decoded.sid, userId: decoded.sub, revokedAt: null, expiresAt: { $gt: now } }).select('_id userId'),
+    User.findById(decoded.sub).select('_id role status isActive'),
+  ]);
+
+  if (!session || !user || user.status !== 'active' || !user.isActive) return null;
+  return { id: user._id.toString(), role: user.role, sessionId: session._id.toString() };
+};
+
+export const protect = async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
+  const token = tokenFromRequest(req);
   if (!token) {
     res.status(401).json({ message: 'Not authorized, token missing' });
     return;
   }
-
   try {
-    // Verify token
-    const decoded = jwt.verify(
-      token,
-      process.env.JWT_SECRET || 'fallback_secret'
-    ) as { id: string; role: string };
-
-    // Attach decoded user payload to request
-    req.user = {
-      id: decoded.id,
-      role: decoded.role,
-    };
-
+    const auth = await resolveAuthentication(token);
+    if (!auth) {
+      res.status(401).json({ message: 'Not authorized, token verification failed' });
+      return;
+    }
+    req.user = { id: auth.id, role: auth.role };
+    req.sessionId = auth.sessionId;
     next();
   } catch (error) {
-    res.status(401).json({ message: 'Not authorized, token verification failed' });
+    next(error);
   }
 };
 
-// Middleware to attach the user when a valid token is present, but never block anonymous access
-export const optionalAuth = async (
-  req: AuthenticatedRequest,
-  res: Response,
-  next: NextFunction
-): Promise<void> => {
-  let token: string | undefined;
-
-  // Read token from cookies
-  if (req.cookies && req.cookies.token) {
-    token = req.cookies.token;
-  }
-
+// Invalid optional credentials remain anonymous, matching existing public-route behavior.
+export const optionalAuth = async (req: AuthenticatedRequest, _res: Response, next: NextFunction): Promise<void> => {
+  const token = tokenFromRequest(req);
   if (!token) {
     next();
     return;
   }
-
   try {
-    const decoded = jwt.verify(
-      token,
-      process.env.JWT_SECRET || 'fallback_secret'
-    ) as { id: string; role: string };
-
-    req.user = {
-      id: decoded.id,
-      role: decoded.role,
-    };
-  } catch (error) {
-    // Invalid/expired token — treat as anonymous
-  }
-
-  next();
-};
-
-// Middleware to restrict access based on roles
-export const authorize = (...roles: string[]) => {
-  return (
-    req: AuthenticatedRequest,
-    res: Response,
-    next: NextFunction
-  ): void => {
-    if (!req.user || !roles.includes(req.user.role)) {
-      res.status(403).json({ message: 'Not authorized to access this route' });
-      return;
+    const auth = await resolveAuthentication(token);
+    if (auth) {
+      req.user = { id: auth.id, role: auth.role };
+      req.sessionId = auth.sessionId;
     }
     next();
-  };
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const authorize = (...roles: string[]) => (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+  if (!req.user || !roles.includes(req.user.role)) {
+    res.status(403).json({ message: 'Not authorized to access this route' });
+    return;
+  }
+  next();
 };

@@ -4,16 +4,24 @@ import { Notification } from '../models/Notification.js';
 import bcrypt from 'bcryptjs';
 import { sendTokenCookie } from '../utils/generateToken.js';
 import { AuthenticatedRequest } from '../middlewares/authMiddleware.js';
+import { Session } from '../models/Session.js';
+import jwt from 'jsonwebtoken';
+import { getJwtSecret } from '../config/security.js';
+
+const normalizeEmail = (value: string): string => value.trim().toLowerCase();
+const emailLookup = (email: string) => ({
+  $expr: { $eq: [{ $toLower: { $trim: { input: { $ifNull: ['$email', ''] } } } }, email] },
+});
 
 // @desc    Register user
 // @route   POST /api/auth/signup
 // @access  Public
 export const signup = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { fullName, email, password, confirmPassword } = req.body;
+    const { fullName, email: rawEmail, password, confirmPassword } = req.body || {};
 
     // 1. Basic validation
-    if (!fullName || !email || !password || !confirmPassword) {
+    if (typeof fullName !== 'string' || typeof rawEmail !== 'string' || typeof password !== 'string' || typeof confirmPassword !== 'string' || !fullName.trim() || !rawEmail.trim()) {
       res.status(400).json({ message: 'All fields are required' });
       return;
     }
@@ -23,13 +31,19 @@ export const signup = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    if (password.length < 6) {
-      res.status(400).json({ message: 'Password must be at least 6 characters' });
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ message: 'Password must be between 6 and 128 characters' });
+      return;
+    }
+
+    const email = normalizeEmail(rawEmail);
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || fullName.trim().length > 100) {
+      res.status(400).json({ message: 'Please provide valid signup details' });
       return;
     }
 
     // 2. Check if user already exists
-    const userExists = await User.findOne({ email });
+    const userExists = await User.findOne(emailLookup(email)).select('_id');
     if (userExists) {
       res.status(400).json({ message: `The email '${email}' is already registered` });
       return;
@@ -41,7 +55,7 @@ export const signup = async (req: Request, res: Response): Promise<void> => {
 
     // 4. Create user in database (Spec 3.2: status 'pending', isActive false, joinDate null)
     const newUser = await User.create({
-      fullName,
+      fullName: fullName.trim(),
       email,
       password: hashedPassword,
       status: 'pending',
@@ -49,17 +63,21 @@ export const signup = async (req: Request, res: Response): Promise<void> => {
       joinDate: null,
     });
 
-    // 5. Notify all admin users that a new member application is pending approval
-    const admins = await User.find({ role: 'admin' }).select('_id');
-    for (const admin of admins) {
-      await Notification.create({
-        userId: admin._id,
-        sender: newUser._id,
-        type: 'application_received',
-        title: 'New Member Application',
-        message: `${fullName} (${email}) has registered and is pending approval.`,
-        link: '/dashboard/admin',
-      });
+    // Notification delivery is non-critical to successful account registration.
+    try {
+      const admins = await User.find({ role: 'admin' }).select('_id');
+      if (admins.length) {
+        await Notification.insertMany(admins.map((admin) => ({
+          userId: admin._id,
+          sender: newUser._id,
+          type: 'application_received',
+          title: 'New Member Application',
+          message: `${fullName.trim()} (${email}) has registered and is pending admin approval.`,
+          link: '/dashboard/admin',
+        })), { ordered: false });
+      }
+    } catch {
+      // Do not fail signup or log submitted personal data for notification errors.
     }
 
     // Spec 4.2: Show message "Your account is pending admin approval" and do NOT login automatically
@@ -68,7 +86,11 @@ export const signup = async (req: Request, res: Response): Promise<void> => {
       message: 'Your account is pending admin approval.',
     });
   } catch (error: any) {
-    res.status(500).json({ message: error.message || 'Server Error' });
+      if (error?.code === 11000) {
+        res.status(400).json({ message: 'An account with that email is already registered' });
+        return;
+      }
+      res.status(500).json({ message: 'Server Error' });
   }
 };
 
@@ -77,15 +99,20 @@ export const signup = async (req: Request, res: Response): Promise<void> => {
 // @access  Public
 export const login = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { email, password } = req.body;
+    const { email: rawEmail, password } = req.body || {};
 
-    if (!email || !password) {
+    if (typeof rawEmail !== 'string' || typeof password !== 'string' || !rawEmail.trim() || password.length === 0 || password.length > 128) {
       res.status(400).json({ message: 'Please provide email and password' });
+      return;
+    }
+    const email = normalizeEmail(rawEmail);
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(401).json({ message: 'Invalid credentials' });
       return;
     }
 
     // Find user and explicitly select password (which is excluded by default)
-    const user = await User.findOne({ email }).select('+password');
+    const user = await User.findOne(emailLookup(email)).select('+password');
     if (!user) {
       res.status(401).json({ message: 'Invalid credentials' });
       return;
@@ -111,7 +138,9 @@ export const login = async (req: Request, res: Response): Promise<void> => {
     }
 
     // On success: Generate JWT token and save it to an httpOnly cookie
-    sendTokenCookie(user._id.toString(), user.role, res);
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const session = await Session.create({ userId: user._id, expiresAt });
+    sendTokenCookie(user._id.toString(), session._id.toString(), res);
 
     res.status(200).json({
       success: true,
@@ -135,11 +164,27 @@ export const login = async (req: Request, res: Response): Promise<void> => {
 // @access  Private (Authenticated)
 export const logout = async (req: Request, res: Response): Promise<void> => {
   try {
-    res.cookie('token', '', {
+    const token = req.cookies?.token;
+    if (typeof token === 'string') {
+      try {
+        const decoded = jwt.verify(token, getJwtSecret());
+        if (decoded && typeof decoded !== 'string' && typeof decoded.sid === 'string' &&
+            typeof decoded.sub === 'string') {
+          await Session.updateOne(
+            { _id: decoded.sid, userId: decoded.sub, revokedAt: null },
+            { $set: { revokedAt: new Date() } }
+          );
+        }
+      } catch {
+        // Logout remains safe and clears the cookie for malformed or expired tokens.
+      }
+    }
+
+    res.clearCookie('token', {
       httpOnly: true,
-      expires: new Date(0), // Set expiry in the past to delete the cookie
       secure: process.env.NODE_ENV === 'production',
       sameSite: 'strict' as const,
+      path: '/',
     });
 
     res.status(200).json({ success: true, message: 'Logged out successfully' });

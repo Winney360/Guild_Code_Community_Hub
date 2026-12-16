@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "test": "tsc --ignoreConfig --target ES2023 --module NodeNext --moduleResolution NodeNext --types node --skipLibCheck --outDir .test-dist tests/matching.test.ts src/utils/matching.ts && node --test .test-dist/tests/matching.test.js",
     "lint": "eslint .",
     "preview": "vite preview"
   },

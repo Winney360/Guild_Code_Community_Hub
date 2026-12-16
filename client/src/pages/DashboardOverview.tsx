@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.js';
 import ScrollReveal from '../components/ScrollReveal.js';
+import { calculateMatchScore, normalizeTags, rankMatches, type MatchResult } from '../utils/matching.js';
 
 interface DashboardStats {
   activeProjects: number;
@@ -19,6 +20,37 @@ interface NotificationItem {
   createdAt: string;
 }
 
+interface Recommendation {
+  id: string;
+  title: string;
+  description: string;
+  href: string;
+  kind: 'Project' | 'Collaboration';
+  match: MatchResult;
+  matchingSkills: string[];
+}
+
+interface OwnerReference { _id?: string | { toString(): string } }
+interface ProjectRecord { _id?: string | { toString(): string }; title?: string; shortDescription?: string; description?: string; techStack?: unknown; byUser?: OwnerReference; isVisible?: boolean }
+interface CollaborationRecord { _id?: string | { toString(): string }; title?: string; description?: string; requiredSkills?: unknown; techStack?: unknown; byUser?: OwnerReference; status?: string }
+interface ListResponse<T> { success?: boolean; data?: T[] }
+interface ProfileResponse { user?: { _id?: string | { toString(): string }; skills?: unknown; specializations?: unknown } }
+
+function idString(value: unknown): string | null {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && 'toString' in value && typeof value.toString === 'function') {
+    const id = value.toString();
+    return id === '[object Object]' ? null : id;
+  }
+  return null;
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init);
+  if (!response.ok) throw new Error(`Request failed (${response.status})`);
+  return response.json() as Promise<T>;
+}
+
 export const DashboardOverview: React.FC = () => {
   const { user } = useAuth();
   const [stats, setStats] = useState<DashboardStats>({
@@ -28,33 +60,81 @@ export const DashboardOverview: React.FC = () => {
     profileViews: 0,
   });
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  const fetchDashboardData = async () => {
-    try {
-      // Fetch user stats
-      const statsRes = await fetch('/api/stats/dashboard');
-      if (statsRes.ok) {
-        const statsData = await statsRes.json();
-        setStats(statsData.stats);
-      }
-
-      // Fetch user notifications
-      const notificationsRes = await fetch('/api/notifications');
-      if (notificationsRes.ok) {
-        const notificationsData = await notificationsRes.json();
-        setNotifications(notificationsData.data || []);
-      }
-    } catch (err) {
-      console.error('Error fetching member dashboard data:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [recommendations, setRecommendations] = useState<Recommendation[]>([]);
+  const [matchingSkills, setMatchingSkills] = useState<string[]>([]);
+  const [recommendationState, setRecommendationState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [recommendationError, setRecommendationError] = useState('');
+  const [statsLoading, setStatsLoading] = useState(true);
+  const [notificationsLoading, setNotificationsLoading] = useState(true);
+  const [statsError, setStatsError] = useState(false);
+  const [notificationsError, setNotificationsError] = useState(false);
 
   useEffect(() => {
-    fetchDashboardData();
-  }, []);
+    let active = true;
+    const loadRecommendations = async () => {
+      try {
+        const [profileData, projectsData, collaborationsData] = await Promise.all([
+          fetchJson<ProfileResponse>('/api/auth/me', { credentials: 'include' }),
+          fetchJson<ListResponse<ProjectRecord>>('/api/projects'),
+          fetchJson<ListResponse<CollaborationRecord>>('/api/collaborations'),
+        ]);
+        if (!profileData.user || !Array.isArray(projectsData.data) || !Array.isArray(collaborationsData.data)) throw new Error('Recommendation response data was malformed.');
+        const profile = profileData.user;
+        const memberSkills = normalizeTags([
+          ...(Array.isArray(profile.skills) ? profile.skills : []),
+          ...(Array.isArray(profile.specializations) ? profile.specializations : []),
+        ]);
+        const memberId = idString(profile._id) ?? idString(user?._id);
+        const candidates: Recommendation[] = [
+          ...projectsData.data.flatMap((project): Recommendation[] => {
+            const id = idString(project._id);
+            if (!id || !project.title || project.isVisible !== true || (memberId && idString(project.byUser?._id) === memberId)) return [];
+            const opportunitySkills = normalizeTags(project.techStack);
+            const match = calculateMatchScore({ skillAlignment: { member: memberSkills.map((tag) => tag.key), opportunity: opportunitySkills.map((tag) => tag.key) } });
+            if (!match.evidence.sharedSkills) return [];
+            return [{ id, title: project.title, description: project.shortDescription || project.description || '', href: `/projects/${id}`, kind: 'Project', match, matchingSkills: opportunitySkills.filter((tag) => memberSkills.some((mine) => mine.key === tag.key)).map((tag) => tag.label) }];
+          }),
+          ...collaborationsData.data.flatMap((collaboration): Recommendation[] => {
+            const id = idString(collaboration._id);
+            if (!id || !collaboration.title || collaboration.status !== 'open' || (memberId && idString(collaboration.byUser?._id) === memberId)) return [];
+            const opportunitySkills = normalizeTags([
+              ...(Array.isArray(collaboration.requiredSkills) ? collaboration.requiredSkills : []),
+              ...(Array.isArray(collaboration.techStack) ? collaboration.techStack : []),
+            ]);
+            const match = calculateMatchScore({ skillAlignment: { member: memberSkills.map((tag) => tag.key), opportunity: opportunitySkills.map((tag) => tag.key) } });
+            if (!match.evidence.sharedSkills) return [];
+            return [{ id, title: collaboration.title, description: collaboration.description || '', href: `/collaborate/${id}`, kind: 'Collaboration', match, matchingSkills: opportunitySkills.filter((tag) => memberSkills.some((mine) => mine.key === tag.key)).map((tag) => tag.label) }];
+          }),
+        ];
+        const ranked = rankMatches(candidates, (item) => item.match, (item) => `${item.kind}:${item.id}`, (item) => item.match.evidence.sharedSkills).slice(0, 3).map(({ item }) => item);
+        if (active) {
+          setMatchingSkills(memberSkills.map((tag) => tag.label)); setRecommendations(ranked);
+          setRecommendationState('ready');
+        }
+      } catch (error) {
+        console.error('Error loading recommendations:', error);
+        if (active) { setRecommendationError('We could not load recommendations. Please try again later.'); setRecommendationState('error'); }
+      }
+    };
+    const loadStats = async () => {
+      try {
+        const data = await fetchJson<{ stats?: DashboardStats }>('/api/stats/dashboard');
+        if (!data.stats || !active) throw new Error('Dashboard statistics response was malformed.');
+        setStats(data.stats);
+      } catch (error) { console.error('Error loading dashboard statistics:', error); if (active) setStatsError(true); }
+      finally { if (active) setStatsLoading(false); }
+    };
+    const loadNotifications = async () => {
+      try {
+        const data = await fetchJson<{ data?: NotificationItem[] }>('/api/notifications');
+        if (!Array.isArray(data.data) || !active) throw new Error('Notifications response was malformed.');
+        setNotifications(data.data);
+      } catch (error) { console.error('Error loading dashboard notifications:', error); if (active) setNotificationsError(true); }
+      finally { if (active) setNotificationsLoading(false); }
+    };
+    void loadRecommendations(); void loadStats(); void loadNotifications();
+    return () => { active = false; };
+  }, [user?._id]);
 
   const getTimeElapsed = (dateString: string) => {
     const date = new Date(dateString);
@@ -69,16 +149,7 @@ export const DashboardOverview: React.FC = () => {
     return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   };
 
-  if (loading) {
-    return (
-      <div className="flex flex-col items-center justify-center min-h-[400px] select-none">
-        <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-[#006655] mb-4"></div>
-        <p className="text-xs text-[#5c7075] font-semibold">Loading dashboard overview...</p>
-      </div>
-    );
-  }
-
-  const recentActivities = notifications.slice(0, 4);
+  const recentActivities = notificationsLoading || notificationsError ? [] : notifications.slice(0, 4);
 
   return (
     <div className="space-y-8 font-sans text-[#091e22]">
@@ -105,7 +176,7 @@ export const DashboardOverview: React.FC = () => {
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.25 7.125C2.25 6.504 2.754 6 3.375 6h6c.621 0 1.125.504 1.125 1.125v3.75c0 .621-.504 1.125-1.125 1.125h-6a1.125 1.125 0 01-1.125-1.125v-3.75zM14.25 8.625c0-.621.504-1.125 1.125-1.125h5.25c.621 0 1.125.504 1.125 1.125v8.25c0 .621-.504 1.125-1.125 1.125h-5.25a1.125 1.125 0 01-1.125-1.125v-8.25zM3.75 16.125c0-.621.504-1.125 1.125-1.125h5.25c.621 0 1.125.504 1.125 1.125v2.25c0 .621-.504 1.125-1.125 1.125h-5.25a1.125 1.125 0 01-1.125-1.125v-2.25z" />
               </svg>
             </span>
-            <span className="text-2xl font-extrabold leading-tight">{stats.activeProjects}</span>
+            <span className="text-2xl font-extrabold leading-tight">{statsLoading ? '…' : statsError ? '—' : stats.activeProjects}</span>
           </div>
           <span className="text-[10px] font-bold text-[#5c7075] uppercase tracking-wider">Active Projects</span>
         </div>
@@ -118,7 +189,7 @@ export const DashboardOverview: React.FC = () => {
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2.25 2.25 0 11-4.5 0 2.25 2.25 0 014.5 0zm-13.5 0a2.25 2.25 0 11-4.5 0 2.25 2.25 0 014.5 0z" />
               </svg>
             </span>
-            <span className="text-2xl font-extrabold leading-tight">{stats.openCollaborations}</span>
+            <span className="text-2xl font-extrabold leading-tight">{statsLoading ? '…' : statsError ? '—' : stats.openCollaborations}</span>
           </div>
           <span className="text-[10px] font-bold text-[#5c7075] uppercase tracking-wider">Open Collaborations</span>
         </div>
@@ -131,7 +202,7 @@ export const DashboardOverview: React.FC = () => {
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
               </svg>
             </span>
-            <span className="text-2xl font-extrabold leading-tight">{stats.newApplications}</span>
+            <span className="text-2xl font-extrabold leading-tight">{statsLoading ? '…' : statsError ? '—' : stats.newApplications}</span>
           </div>
           <span className="text-[10px] font-bold text-[#5c7075] uppercase tracking-wider">Pending Applications</span>
         </div>
@@ -145,7 +216,7 @@ export const DashboardOverview: React.FC = () => {
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
               </svg>
             </span>
-            <span className="text-2xl font-extrabold leading-tight">{stats.profileViews}</span>
+            <span className="text-2xl font-extrabold leading-tight">{statsLoading ? '…' : statsError ? '—' : stats.profileViews}</span>
           </div>
           <span className="text-[10px] font-bold text-[#5c7075] uppercase tracking-wider">Total Project Views</span>
         </div>
@@ -153,6 +224,43 @@ export const DashboardOverview: React.FC = () => {
       </ScrollReveal>
 
       {/* 2. Recent Activity */}
+      <ScrollReveal>
+        <section className="rounded-3xl border border-[#006655]/15 bg-white p-6 shadow-sm dark:border-[#00a88a]/20">
+          <div className="mb-5 flex items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-extrabold">Picked for your skills</h2>
+              <p className="mt-1 text-xs text-[#5c7075]">Projects and open teams that match your profile.</p>
+            </div>
+            <Link to="/dashboard/settings" className="text-xs font-semibold text-[#006655] hover:underline">Edit skills</Link>
+          </div>
+          {recommendationState === 'loading' ? (
+            <p className="py-6 text-center text-xs text-[#5c7075]">Loading recommendations…</p>
+          ) : recommendationState === 'error' ? (
+            <p role="status" className="py-6 text-center text-xs text-rose-700">{recommendationError}</p>
+          ) : recommendations.length ? (
+            <div className="grid gap-4 md:grid-cols-3">
+              {recommendations.map((item) => (
+                <Link key={`${item.kind}-${item.id}`} to={item.href} className="rounded-2xl border border-slate-200 p-4 transition hover:border-[#006655]/40 hover:shadow-sm">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#006655]">{item.kind} · {item.match.scorePercent}% match</span>
+                  <h3 className="mt-2 line-clamp-1 text-sm font-bold">{item.title}</h3>
+                  <p className="mt-1 line-clamp-2 min-h-9 text-xs text-[#5c7075]">{item.description}</p>
+                  <p className="mt-2 text-[10px] text-[#5c7075]">Data coverage: {item.match.dataCoveragePercent}%</p>
+                  {item.match.qualifiesForStrongLabel && <span className="mt-2 inline-block rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-bold text-emerald-800">Strong match</span>}
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {item.matchingSkills.map((skill) => <span key={skill} className="rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-800">{skill}</span>)}
+                  </div>
+                </Link>
+              ))}
+            </div>
+          ) : matchingSkills.length ? (
+            <p className="py-6 text-center text-xs text-[#5c7075]">No matching opportunities yet. Check back as new projects and teams are posted.</p>
+          ) : (
+            <p className="py-6 text-center text-xs text-[#5c7075]">Add skills to your profile to get project and team matches.</p>
+          )}
+        </section>
+      </ScrollReveal>
+
+      {/* 3. Recent Activity */}
       <div className="flex flex-col gap-6">
           <ScrollReveal>
           <div className="bg-white border border-[#006655]/15 dark:border-[#00a88a]/20 rounded-3xl p-6 shadow-sm">
@@ -163,7 +271,7 @@ export const DashboardOverview: React.FC = () => {
 
             {/* Activity Timeline List */}
             <div className="space-y-6">
-              {recentActivities.length > 0 ? (
+              {notificationsLoading ? <p className="text-xs text-[#5c7075]">Loading activity…</p> : notificationsError ? <p role="status" className="text-xs text-rose-700">Recent activity could not be loaded.</p> : recentActivities.length > 0 ? (
                 recentActivities.map((act) => (
                   <div key={act._id} className="flex items-start gap-4">
                     <div className="w-8 h-8 rounded-xl bg-[#006655]/10 text-[#006655] border border-[#006655]/20 flex items-center justify-center shrink-0 select-none">

@@ -13,9 +13,13 @@ import eventRoutes from './routes/eventRoutes.js';
 import applicationRoutes from './routes/applicationRoutes.js';
 import notificationRoutes from './routes/notificationRoutes.js';
 import commentRoutes from './routes/commentRoutes.js';
+import { validateSecurityConfig } from './config/security.js';
 
 // Load environment variables
 dotenv.config();
+
+// Fail before opening the database or accepting requests if signing config is unsafe.
+validateSecurityConfig();
 
 const app = express();
 const PORT = process.env.PORT || 5000;

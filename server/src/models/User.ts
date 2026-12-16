@@ -12,8 +12,9 @@ const UserSchema = new Schema(
             unique: true,
             trim: true,
             lowercase: true,
+            maxlength: [254, 'Email cannot exceed 254 characters'],
             match: [
-            /^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/,
+            /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
             'Please add a valid email address'],
         },
         password: {

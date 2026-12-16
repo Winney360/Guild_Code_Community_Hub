@@ -1,11 +1,12 @@
 import jwt from 'jsonwebtoken';
 import { Response } from 'express';
+import { getJwtSecret } from '../config/security.js';
 
-export const sendTokenCookie = (userId: string, role: string, res: Response) => {
+export const sendTokenCookie = (userId: string, sessionId: string, res: Response) => {
   const token = jwt.sign(
-    { id: userId, role },
-    process.env.JWT_SECRET || 'fallback_secret',
-    { expiresIn: '1d' }
+    { sid: sessionId },
+    getJwtSecret(),
+    { subject: userId, expiresIn: '1d' }
   );
 
   const cookieOptions = {
@@ -13,6 +14,7 @@ export const sendTokenCookie = (userId: string, role: string, res: Response) => 
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'strict' as const,
+    path: '/',
   };
 
   res.cookie('token', token, cookieOptions);

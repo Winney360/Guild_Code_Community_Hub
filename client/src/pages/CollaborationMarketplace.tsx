@@ -35,6 +35,9 @@ export const CollaborationMarketplace: React.FC = () => {
 
   // Search & Pagination filter states
   const [search, setSearch] = useState('');
+  const [selectedSkill, setSelectedSkill] = useState('');
+  const [mySkillsOnly, setMySkillsOnly] = useState(false);
+  const [profileSkills, setProfileSkills] = useState<string[]>([]);
   const ITEMS_PER_PAGE = 6;
   const [visibleCount, setVisibleCount] = useState(ITEMS_PER_PAGE);
 
@@ -55,6 +58,25 @@ export const CollaborationMarketplace: React.FC = () => {
     };
     fetchCollaborations();
   }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setProfileSkills([]);
+      setMySkillsOnly(false);
+      return;
+    }
+    let active = true;
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then(async (res) => res.ok ? res.json() : null)
+      .then((data) => {
+        if (!active) return;
+        const profile = data?.user;
+        setProfileSkills([...new Set([...(profile?.skills || []), ...(profile?.specializations || [])]
+          .map((skill: string) => skill.trim()).filter(Boolean))]);
+      })
+      .catch(() => { if (active) setProfileSkills([]); });
+    return () => { active = false; };
+  }, [user]);
 
   const handleLikeCollab = async (collabId: string) => {
     if (!user) {
@@ -98,22 +120,21 @@ export const CollaborationMarketplace: React.FC = () => {
 
   // Filter application
   useEffect(() => {
-    if (!search.trim()) {
-      setFilteredCollabs(collaborations);
-      return;
-    }
-
-    const q = search.toLowerCase();
-    const result = collaborations.filter(
-      (c) =>
-        c.title.toLowerCase().includes(q) ||
-        c.description.toLowerCase().includes(q) ||
-        c.requiredSkills.some((s) => s.toLowerCase().includes(q)) ||
-        c.techStack.some((t) => t.toLowerCase().includes(q))
-    );
+    const q = search.trim().toLowerCase();
+    const result = collaborations.filter((c) => {
+      const opportunitySkills = [...(c.requiredSkills || []), ...(c.techStack || [])];
+      const matchesSearch = !q || c.title.toLowerCase().includes(q) || c.description.toLowerCase().includes(q) ||
+        opportunitySkills.some((skill) => skill.toLowerCase().includes(q));
+      const matchesSelectedSkill = !selectedSkill || opportunitySkills.some((skill) => skill.toLowerCase() === selectedSkill.toLowerCase());
+      const matchesProfile = !mySkillsOnly || profileSkills.some((skill) => opportunitySkills.some((required) => required.toLowerCase() === skill.toLowerCase()));
+      return matchesSearch && matchesSelectedSkill && matchesProfile;
+    });
     setFilteredCollabs(result);
     setVisibleCount(ITEMS_PER_PAGE);
-  }, [search, collaborations]);
+  }, [search, selectedSkill, mySkillsOnly, profileSkills, collaborations]);
+
+  const availableSkills = Array.from(new Set(collaborations.flatMap((item) => [...(item.requiredSkills || []), ...(item.techStack || [])])))
+    .sort((a, b) => a.localeCompare(b));
 
   const getTimeElapsed = (dateString: string) => {
     const date = new Date(dateString);
@@ -139,7 +160,7 @@ export const CollaborationMarketplace: React.FC = () => {
 
       {/* Filter Bar Panel */}
       <ScrollReveal delay={100}>
-      <div className="bg-white border border-[#006655]/15 dark:border-[#00a88a]/20 rounded-2xl p-6 shadow-sm mb-8 flex flex-col sm:flex-row items-center justify-between gap-4">
+      <div className="bg-white border border-[#006655]/15 dark:border-[#00a88a]/20 rounded-2xl p-6 shadow-sm mb-8 flex flex-col gap-4">
         {/* Search Input */}
         <div className="relative w-full sm:max-w-md">
           <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
@@ -156,6 +177,17 @@ export const CollaborationMarketplace: React.FC = () => {
           />
         </div>
 
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="text-[10px] font-bold text-[#5c7075]" htmlFor="collaboration-skill-filter">Skill</label>
+          <select id="collaboration-skill-filter" value={selectedSkill} onChange={(e) => setSelectedSkill(e.target.value)} className="rounded-xl border border-slate-200 bg-[#f8fafc] px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#006655]">
+            <option value="">All skills</option>
+            {availableSkills.map((skill) => <option key={skill} value={skill}>{skill}</option>)}
+          </select>
+          {user && <button type="button" disabled={!profileSkills.length} aria-pressed={mySkillsOnly} onClick={() => setMySkillsOnly((value) => !value)} className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${mySkillsOnly ? 'border-[#006655] bg-[#006655] text-white' : 'border-slate-200 text-[#006655] hover:bg-emerald-50'} disabled:cursor-not-allowed disabled:opacity-50`}>
+            Matches my skills{profileSkills.length ? ` (${profileSkills.length})` : ''}
+          </button>}
+        </div>
         {/* Info Stats indicators */}
         <div className="flex items-center gap-3 shrink-0 text-[10px] font-bold">
           <span className="px-3 py-1.5 bg-[#e6f7f8] text-[#006655] rounded-lg">
@@ -164,6 +196,7 @@ export const CollaborationMarketplace: React.FC = () => {
           <span className="px-3 py-1.5 bg-slate-50 border border-slate-250 text-slate-600 rounded-lg">
             Matches: {loading ? '...' : filteredCollabs.length}
           </span>
+        </div>
         </div>
       </div>
       </ScrollReveal>

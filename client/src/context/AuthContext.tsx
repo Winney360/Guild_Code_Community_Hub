@@ -8,6 +8,8 @@ interface User {
   status: string;
   isActive: boolean;
   profilePicture?: string;
+  skills?: string[];
+  specializations?: string[];
 }
 
 interface AuthContextType {
@@ -22,34 +24,22 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<User | null>(() => {
-    try {
-      const saved = localStorage.getItem('guild_user');
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
+  const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
 
   const checkAuth = async () => {
+    // Remove profile data persisted by older releases; the server session is authoritative.
+    localStorage.removeItem('guild_user');
     try {
-      const res = await fetch('/api/auth/me');
+      const res = await fetch('/api/auth/me', { credentials: 'include' });
       if (res.ok) {
         const data = await res.json();
         setUser(data.user);
-        if (data.user) {
-          localStorage.setItem('guild_user', JSON.stringify(data.user));
-        } else {
-          localStorage.removeItem('guild_user');
-        }
       } else {
         setUser(null);
-        localStorage.removeItem('guild_user');
       }
-    } catch (err) {
+    } catch {
       setUser(null);
-      localStorage.removeItem('guild_user');
     } finally {
       setLoading(false);
     }
@@ -63,15 +53,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
       });
       const data = await res.json();
       if (res.ok) {
         setUser(data.user);
-        if (data.user) {
-          localStorage.setItem('guild_user', JSON.stringify(data.user));
-        }
         return { success: true, user: data.user };
       } else {
         return { success: false, message: data.message || 'Login failed' };
@@ -85,6 +73,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const res = await fetch('/api/auth/signup', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(userData),
       });
@@ -101,9 +90,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST' });
-    } catch (err) {
-      console.error('Logout error', err);
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    } catch {
+      // Clear local UI state even if the network is unavailable.
     } finally {
       setUser(null);
       localStorage.removeItem('guild_user');

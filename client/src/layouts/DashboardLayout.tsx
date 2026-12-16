@@ -1,12 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { Link, useNavigate, useLocation, Outlet } from 'react-router-dom';
+import { Link, useNavigate, useLocation, Outlet, Navigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.js';
 import { ThemeToggle } from '../components/ThemeToggle.js';
 import heroLogo from '../assets/hero.png';
 import heroDarkLogo from '../assets/hero-dark.png';
 
 export const DashboardLayout: React.FC = () => {
-  const { user, logout } = useAuth();
+  const { user, loading, logout } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [showConfirmLogout, setShowConfirmLogout] = useState(false);
@@ -45,8 +45,12 @@ export const DashboardLayout: React.FC = () => {
   const executeLogout = async () => {
     setShowConfirmLogout(false);
     await logout();
-    navigate('/login');
+    navigate('/login', { replace: true });
   };
+
+  // Guard every dashboard URL, including locations restored from browser history.
+  if (loading) return null;
+  if (!user) return <Navigate to="/login" replace state={{ from: location }} />;
 
   const isActive = (path: string) => {
     return location.pathname === path;
